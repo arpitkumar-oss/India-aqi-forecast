@@ -1,0 +1,16 @@
+# Secrets — never commit keys
+.env
+
+# Data — never commit raw or processed data (see data/README.md)
+data/raw/
+data/processed/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# OS / editor
+.DS_Store

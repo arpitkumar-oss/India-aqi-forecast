@@ -1,0 +1,172 @@
+"""Day 1 — Delhi-only PM2.5 fetch from OpenAQ v3.
+
+Usage (from the repo root, after `pip install -r requirements.txt`):
+    cp .env.example .env   # then put your free OpenAQ key in .env
+    python -m src.collect_openaq
+
+What it does:
+  1. Finds OpenAQ locations within 25 km of Delhi centre (28.6139, 77.2090)
+     that measure PM2.5 (OpenAQ v3 parameter id 2).
+  2. Fetches daily aggregates (/sensors/{id}/days) for 2019-01-01 → today
+     for every PM2.5 sensor found, respecting the 60 req/min limit.
+  3. Saves one Parquet file to data/raw/openaq/delhi_pm25_daily.parquet
+     (raw data is git-ignored — never commit it).
+  4. Prints the first 10 rows and the missing % per sensor.
+
+Known trap: OpenAQ has almost no CPCB data from Nov 2022 – Feb 2025.
+If that window looks empty, it is a source gap, not a bug here.
+The Zenodo harmonised CPCB CSV is the Day 2/3 fallback (see data/README.md).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import requests
+from dotenv import load_dotenv
+
+BASE_URL = "https://api.openaq.org/v3"
+DELHI_LAT, DELHI_LON = 28.6139, 77.2090
+RADIUS_M = 25_000
+DATE_FROM = "2019-01-01"
+DATE_TO = date.today().isoformat()
+OUT_PATH = Path("data/raw/openaq/delhi_pm25_daily.parquet")
+
+
+def _headers() -> dict[str, str]:
+    key = os.getenv("OPENAQ_API_KEY")
+    if not key:
+        print("ERROR: OPENAQ_API_KEY is not set.", file=sys.stderr)
+        print("  1. Copy .env.example to .env", file=sys.stderr)
+        print("  2. Get a free key at https://openaq.org/ and paste it in .env", file=sys.stderr)
+        raise SystemExit(1)
+    return {"X-API-Key": key}
+
+
+def _get(session: requests.Session, path: str, params: dict) -> dict:
+    """GET with one retry on 429 (OpenAQ limit: 60 req/min, 2,000/hr)."""
+    url = f"{BASE_URL}{path}"
+    resp = session.get(url, params=params, timeout=60)
+    if resp.status_code == 429:
+        time.sleep(60)
+        resp = session.get(url, params=params, timeout=60)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def find_delhi_pm25_sensors(session: requests.Session) -> list[dict]:
+    """Return [{location_id, location_name, sensor_id, sensor_name}, ...]."""
+    sensors: list[dict] = []
+    page = 1
+    while True:
+        data = _get(
+            session,
+            "/locations",
+            {
+                "coordinates": f"{DELHI_LAT},{DELHI_LON}",
+                "radius": RADIUS_M,
+                "parameters_id": 2,  # PM2.5 in OpenAQ v3
+                "limit": 100,
+                "page": page,
+            },
+        )
+        for loc in data.get("results", []):
+            for sensor in loc.get("sensors", []):
+                param = sensor.get("parameter", {})
+                if param.get("name") == "pm25":
+                    sensors.append(
+                        {
+                            "location_id": loc["id"],
+                            "location_name": loc.get("name"),
+                            "sensor_id": sensor["id"],
+                            "sensor_name": sensor.get("name"),
+                        }
+                    )
+        meta = data.get("meta", {})
+        if page >= meta.get("pages", 1):
+            break
+        page += 1
+        time.sleep(1)  # stay well under 60 req/min
+    return sensors
+
+
+def fetch_sensor_days(session: requests.Session, sensor_id: int) -> pd.DataFrame:
+    """Daily aggregates for one sensor, 2019 → today, all pages."""
+    frames: list[pd.DataFrame] = []
+    page = 1
+    while True:
+        data = _get(
+            session,
+            f"/sensors/{sensor_id}/days",
+            {"date_from": DATE_FROM, "date_to": DATE_TO, "limit": 1000, "page": page},
+        )
+        rows = data.get("results", [])
+        if rows:
+            # json_normalize flattens nested {"date": {"local": ...},
+            # "value": {"value": ...}} into date.local / value.value columns.
+            frames.append(pd.json_normalize(rows))
+        meta = data.get("meta", {})
+        if page >= meta.get("pages", 1):
+            break
+        page += 1
+        time.sleep(1)
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
+def main() -> None:
+    load_dotenv()
+    session = requests.Session()
+    session.headers.update(_headers())
+
+    sensors = find_delhi_pm25_sensors(session)
+    print(f"Found {len(sensors)} PM2.5 sensors near Delhi.")
+    if not sensors:
+        print("No sensors found — check the API key and the OpenAQ status page.")
+        raise SystemExit(1)
+
+    all_frames: list[pd.DataFrame] = []
+    for s in sensors:
+        df = fetch_sensor_days(session, s["sensor_id"])
+        if df.empty:
+            print(f"  {s['location_name']}: no daily data returned")
+            continue
+        df["location_id"] = s["location_id"]
+        df["location_name"] = s["location_name"]
+        df["sensor_id"] = s["sensor_id"]
+        all_frames.append(df)
+        print(f"  {s['location_name']}: {len(df)} daily rows")
+
+    if not all_frames:
+        print("No daily data fetched for any sensor.")
+        raise SystemExit(1)
+
+    out = pd.concat(all_frames, ignore_index=True)
+    # Normalise the columns we care about; keep everything else as returned.
+    if "date.local" in out.columns:
+        out["date"] = pd.to_datetime(out["date.local"]).dt.date
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    out.to_parquet(OUT_PATH, index=False)
+    print(f"\nSaved {len(out):,} rows to {OUT_PATH}")
+
+    print("\nFirst 10 rows:")
+    print(out.head(10).to_string(index=False))
+
+    print("\nMissing % (value column) per sensor:")
+    value_col = "value.value" if "value.value" in out.columns else "value"
+    missing = (
+        out.groupby("location_name")[value_col]
+        .apply(lambda s: round(100 * s.isna().mean(), 1))
+        .sort_values(ascending=False)
+    )
+    print(missing.to_string())
+
+
+if __name__ == "__main__":
+    main()
