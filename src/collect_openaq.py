@@ -107,8 +107,9 @@ def fetch_sensor_days(session: requests.Session, sensor_id: int) -> pd.DataFrame
         )
         rows = data.get("results", [])
         if rows:
-            # json_normalize flattens nested {"date": {"local": ...},
-            # "value": {"value": ...}} into date.local / value.value columns.
+            # json_normalize flattens nested {"datetimeFrom": {"local": ...},
+            # "value": ...} into datetimeFrom.local / datetimeTo.local columns.
+            # (The /days endpoint returns datetimeFrom/datetimeTo, not "date".)
             frames.append(pd.json_normalize(rows))
         meta = data.get("meta", {})
         if page >= meta.get("pages", 1):
@@ -149,8 +150,16 @@ def main() -> None:
 
     out = pd.concat(all_frames, ignore_index=True)
     # Normalise the columns we care about; keep everything else as returned.
-    if "date.local" in out.columns:
-        out["date"] = pd.to_datetime(out["date.local"]).dt.date
+    # /days returns datetimeFrom.local (not date.local), so check both.
+    date_col = next(
+        (c for c in ("date.local", "datetimeFrom.local", "period.datetimeFrom.local")
+         if c in out.columns),
+        None,
+    )
+    if date_col:
+        out["date"] = pd.to_datetime(out[date_col]).dt.date
+    else:
+        print(f"WARNING: no date column found, columns are: {list(out.columns)}")
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     out.to_parquet(OUT_PATH, index=False)
     print(f"\nSaved {len(out):,} rows to {OUT_PATH}")
