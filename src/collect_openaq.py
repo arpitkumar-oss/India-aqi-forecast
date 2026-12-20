@@ -59,6 +59,21 @@ def _get(session: requests.Session, path: str, params: dict) -> dict:
     return resp.json()
 
 
+def _has_more_pages(data: dict, rows: list, limit: int, page: int) -> bool:
+    """True if another page is worth fetching.
+
+    OpenAQ v3's meta does not reliably include ``pages`` (its example
+    meta has only page/limit/found, and ``found`` can be the string
+    ">1000"), so a full page is the reliable signal that more rows
+    exist. If ``pages`` is present, trust it instead.
+    """
+    meta = data.get("meta", {})
+    pages = meta.get("pages")
+    if pages is not None:
+        return page < pages
+    return len(rows) >= limit
+
+
 def find_delhi_pm25_sensors(session: requests.Session) -> list[dict]:
     """Return [{location_id, location_name, sensor_id, sensor_name}, ...]."""
     sensors: list[dict] = []
@@ -75,7 +90,8 @@ def find_delhi_pm25_sensors(session: requests.Session) -> list[dict]:
                 "page": page,
             },
         )
-        for loc in data.get("results", []):
+        results = data.get("results", [])
+        for loc in results:
             for sensor in loc.get("sensors", []):
                 param = sensor.get("parameter", {})
                 if param.get("name") == "pm25":
@@ -87,12 +103,39 @@ def find_delhi_pm25_sensors(session: requests.Session) -> list[dict]:
                             "sensor_name": sensor.get("name"),
                         }
                     )
-        meta = data.get("meta", {})
-        if page >= meta.get("pages", 1):
+        if not _has_more_pages(data, results, 100, page):
             break
         page += 1
         time.sleep(1)  # stay well under 60 req/min
     return sensors
+
+
+def add_date_column(df: pd.DataFrame) -> pd.DataFrame:
+    """Create a ``date`` column from whatever date field OpenAQ returned.
+
+    The /days endpoint returns the day inside
+    ``period.datetimeFrom.local`` (e.g. "2025-02-01T00:00:00+05:30"),
+    which json_normalize flattens to ``period.datetimeFrom.local`` —
+    not ``date.local`` as the original script assumed. Try the real
+    field first, then fall back to the older/alternate names, so a
+    future API shape does not silently produce a file with no date.
+    """
+    candidates = [
+        "period.datetimeFrom.local",
+        "period.datetimeFrom.utc",
+        "datetimeFrom.local",
+        "datetimeFrom.utc",
+        "date.local",
+        "datetime.local",
+    ]
+    for col in candidates:
+        if col in df.columns:
+            df["date"] = pd.to_datetime(df[col]).dt.date
+            return df
+    raise ValueError(
+        "Could not find a date column in the OpenAQ response. "
+        f"Columns were: {df.columns.tolist()}"
+    )
 
 
 def fetch_sensor_days(session: requests.Session, sensor_id: int) -> pd.DataFrame:
@@ -107,12 +150,11 @@ def fetch_sensor_days(session: requests.Session, sensor_id: int) -> pd.DataFrame
         )
         rows = data.get("results", [])
         if rows:
-            # json_normalize flattens nested {"datetimeFrom": {"local": ...},
-            # "value": ...} into datetimeFrom.local / datetimeTo.local columns.
-            # (The /days endpoint returns datetimeFrom/datetimeTo, not "date".)
+            # json_normalize flattens nested
+            # {"period": {"datetimeFrom": {"local": ...}}} into
+            # period.datetimeFrom.local, and "value" stays a plain number.
             frames.append(pd.json_normalize(rows))
-        meta = data.get("meta", {})
-        if page >= meta.get("pages", 1):
+        if not _has_more_pages(data, rows, 1000, page):
             break
         page += 1
         time.sleep(1)
@@ -150,16 +192,9 @@ def main() -> None:
 
     out = pd.concat(all_frames, ignore_index=True)
     # Normalise the columns we care about; keep everything else as returned.
-    # /days returns datetimeFrom.local (not date.local), so check both.
-    date_col = next(
-        (c for c in ("date.local", "datetimeFrom.local", "period.datetimeFrom.local")
-         if c in out.columns),
-        None,
-    )
-    if date_col:
-        out["date"] = pd.to_datetime(out[date_col]).dt.date
-    else:
-        print(f"WARNING: no date column found, columns are: {list(out.columns)}")
+    # Raises a clear error (instead of silently saving a file with no
+    # date column) if OpenAQ changes its response shape again.
+    out = add_date_column(out)
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     out.to_parquet(OUT_PATH, index=False)
     print(f"\nSaved {len(out):,} rows to {OUT_PATH}")
