@@ -49,14 +49,44 @@ def _headers() -> dict[str, str]:
 
 
 def _get(session: requests.Session, path: str, params: dict) -> dict:
-    """GET with one retry on 429 (OpenAQ limit: 60 req/min, 2,000/hr)."""
+    """GET with retries.
+
+    OpenAQ limit is 60 req/min, 2,000/hr. The connection can also drop
+    mid-download (ChunkedEncodingError / IncompleteRead), so retry
+    transient failures instead of crashing the whole run.
+    """
     url = f"{BASE_URL}{path}"
-    resp = session.get(url, params=params, timeout=60)
-    if resp.status_code == 429:
-        time.sleep(60)
-        resp = session.get(url, params=params, timeout=60)
-    resp.raise_for_status()
-    return resp.json()
+    for attempt in range(4):
+        try:
+            resp = session.get(url, params=params, timeout=60)
+        except (
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        ) as exc:
+            if attempt == 3:
+                raise
+            wait = 10 * (attempt + 1)
+            print(
+                f"  Connection dropped ({exc.__class__.__name__}), "
+                f"retrying in {wait}s (attempt {attempt + 2}/4)...",
+                file=sys.stderr,
+            )
+            time.sleep(wait)
+            continue
+        if resp.status_code == 429:
+            if attempt == 3:
+                resp.raise_for_status()
+            time.sleep(60)
+            continue
+        if resp.status_code in (500, 502, 503, 504):
+            if attempt == 3:
+                resp.raise_for_status()
+            time.sleep(10 * (attempt + 1))
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    raise RuntimeError(f"GET {path} failed after 4 attempts")
 
 
 def _has_more_pages(data: dict, rows: list, limit: int, page: int) -> bool:
@@ -176,7 +206,12 @@ def main() -> None:
 
     all_frames: list[pd.DataFrame] = []
     for s in sensors:
-        df = fetch_sensor_days(session, s["sensor_id"])
+        try:
+            df = fetch_sensor_days(session, s["sensor_id"])
+        except requests.exceptions.RequestException as exc:
+            # One flaky sensor must not throw away the whole run.
+            print(f"  {s['location_name']}: skipped after retries ({exc})")
+            continue
         if df.empty:
             print(f"  {s['location_name']}: no daily data returned")
             continue
