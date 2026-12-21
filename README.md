@@ -8,9 +8,12 @@ This is a portfolio project for AI/ML internship applications (January 2027).
 Delhi gets the deepest analysis; the other seven cities prove the model
 generalises.
 
-> **Status: Day 1 — skeleton only.** The data-fetch script is in place, but
-> no data has been fetched and no model has been trained yet. No MAE/RMSE
-> numbers exist yet, and none are claimed here.
+> **Status: Day 2 — fetch scripts built, full fetch not run yet.**
+> Day 1 is done: Delhi, 73,542 rows from 99 sensors, 2019-01-01 → 2026-12-19.
+> Day 2 scripts are in place (OpenAQ for all 8 cities, Open-Meteo weather,
+> NASA FIRMS fires) and were tested on small samples — see
+> `reports/data_quality.md` for the exact test counts. No model has been
+> trained yet. No MAE/RMSE numbers exist yet, and none are claimed here.
 
 ## How it will work
 
@@ -41,9 +44,9 @@ PM2.5, no leakage from the target day.
 
 ```
 src/
-  collect_openaq.py   # Day 1: Delhi-only PM2.5 fetch (OpenAQ v3)
-  collect_weather.py  # Day 2: Open-Meteo ERA5 + forecast (planned)
-  collect_fires.py    # Day 2: NASA FIRMS (planned)
+  collect_openaq.py   # Day 1+2: PM2.5 fetch, all 8 cities (OpenAQ v3)
+  collect_weather.py  # Day 2: Open-Meteo archive weather, all 8 cities
+  collect_firms.py    # Day 2: NASA FIRMS fires, Punjab+Haryana
   clean.py            # Day 3: -> data/processed/city_day.parquet (planned)
   features.py         # Day 5 (planned)
   evaluate.py         # Day 5: MAE/RMSE vs persistence (planned)
@@ -72,6 +75,23 @@ aggregates for 2019 → today, saves
 `data/raw/openaq/delhi_pm25_daily.parquet`, and prints the first 10 rows
 plus the missing % per sensor. Raw data and `.env` are git-ignored —
 never commit API keys.
+
+## Quickstart — Day 2 (run these in order, in VS Code)
+
+```bash
+git pull
+python -m src.collect_openaq    # all 8 cities, 2019 → today (needs OPENAQ_API_KEY in local .env)
+python -m src.collect_weather   # all 8 cities, 2019 → today (no key needed)
+# FIRMS first: get a free key at https://firms.modaps.eosdis.nasa.gov/api/map_key/
+# and put FIRMS_MAP_KEY= in your local .env, then:
+python -m src.collect_firms     # Punjab+Haryana fires, 2024 → today
+```
+
+Each script prints per-city / per-year row counts — paste them back so
+they can be recorded in `reports/data_quality.md`. If Open-Meteo says
+"Daily API request limit exceeded", wait until tomorrow and re-run:
+the weather script saves after each city-year, so only the skipped
+chunks need re-running.
 
 ## Roadmap
 
