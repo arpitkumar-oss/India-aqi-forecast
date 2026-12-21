@@ -22,6 +22,16 @@ seasons matter most, and 2019–2026 in 5-day windows would be ~580
 requests per source. Run an earlier range explicitly with --start
 if you need it, in small pieces.
 
+NRT vs SP — read this before re-running:
+  * ``*_NRT`` (near-real-time) only covers roughly the last ~2 months.
+    That is why a plain run only produced 2026-10-01 → 2026-12-21.
+  * ``*_SP`` (standard processing / archive) covers older dates.
+    Use it for the backfill, e.g.:
+        python -m src.collect_firms --source VIIRS_NOAA20_SP --start 2024-01-01 --end 2026-09-30
+    then the recent range with NRT as before. The script MERGES with
+    the parquet already on disk instead of overwriting it, so the
+    two runs combine into one file (duplicate dates: newest fetch wins).
+
 API format (verified):
   https://firms.modaps.eosdis.nasa.gov/api/area/csv/[MAP_KEY]/[SOURCE]/[west,south,east,north]/[DAY_RANGE]/[DATE]
   SOURCE: VIIRS_NOAA20_NRT / VIIRS_NOAA21_NRT for recent data,
@@ -138,6 +148,30 @@ def aggregate_fires(df: pd.DataFrame) -> pd.DataFrame:
     return grouped[columns]
 
 
+def merge_with_existing(new: pd.DataFrame, out_path: Path) -> pd.DataFrame:
+    """Merge a new daily frame with the parquet already on disk.
+
+    If there is no file yet, return ``new`` unchanged. Otherwise
+    concatenate, sort by date and drop duplicate dates, keeping the
+    newest fetch — so an SP backfill and an NRT recent run combine
+    into one file instead of one overwriting the other.
+    """
+    if new.empty:
+        if out_path.exists():
+            return pd.read_parquet(out_path)
+        return new
+    if not out_path.exists():
+        return new.sort_values("date").reset_index(drop=True)
+    existing = pd.read_parquet(out_path)
+    combined = pd.concat([existing, new], ignore_index=True)
+    combined["date"] = pd.to_datetime(combined["date"]).dt.date
+    return (
+        combined.sort_values("date")
+        .drop_duplicates(subset=["date"], keep="last")
+        .reset_index(drop=True)
+    )
+
+
 def fetch_window(
     session: requests.Session, key: str, source: str, window_start: date
 ) -> pd.DataFrame:
@@ -183,12 +217,12 @@ def main() -> None:
             print(f"  {window_start}: {int(daily['fire_count'].sum())} fires, {len(daily)} days")
         else:
             print(f"  {window_start}: no fires returned")
-        # Save after each window so a crash loses little.
+        # Save after each window so a crash loses little. Merge with
+        # the file already on disk, so this run never wipes out an
+        # earlier range (e.g. NRT recent data when backfilling SP).
         if frames:
-            so_far = (
-                pd.concat(frames, ignore_index=True)
-                .sort_values("date")
-                .drop_duplicates(subset=["date"])
+            so_far = merge_with_existing(
+                pd.concat(frames, ignore_index=True), OUT_PATH
             )
             OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
             so_far.to_parquet(OUT_PATH, index=False)
@@ -200,7 +234,7 @@ def main() -> None:
         if skipped:
             print(f"Skipped windows: {', '.join(skipped)}")
         return
-    total = pd.concat(frames, ignore_index=True)
+    total = merge_with_existing(pd.concat(frames, ignore_index=True), OUT_PATH)
     print(f"\nSaved {len(total)} daily rows ({int(total['fire_count'].sum()):,} fires) to {OUT_PATH}")
     if skipped:
         print(f"Skipped windows (re-run later): {', '.join(skipped)}")
