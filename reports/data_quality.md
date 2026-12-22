@@ -90,17 +90,33 @@ OpenAQ/CPCB data, not a bug in the fetch — the same gap was
 already present in the Day 1 Delhi-only fetch (2023: 321 rows,
 2024: 587 rows, vs 15,476 in 2025).
 
-**Decision: Zenodo fallback still to be decided.** Options:
-1. Fetch the Zenodo harmonised CPCB dataset for 2023–2024 and
-   fill the gap — best coverage, but a new source to validate
-   (different sensors/averaging, needs a careful merge).
-2. Train with the gap as-is — simplest, and 2025–2026 (the most
-   recent, most complete years) are nearly complete, but the
-   model sees far fewer 2023–2024 examples, including two
-   stubble-burning seasons.
-3. Compromise: use Zenodo only for Delhi first (the best-covered
-   city), check it lines up with OpenAQ where they overlap,
-   then decide whether to extend it to the other cities.
+**Decision (2026-12-23): DO NOT use Zenodo — train with the gap as-is.**
+
+Trial: Zenodo only for Delhi first, checked with
+`src/validate_zenodo_delhi.py` (commit `54e64175`).
+Dataset: Pandey et al., Zenodo 23411316, v4,
+"Air Quality Index (AQI) and Pollutant Dataset for 26 Indian
+Cities (2015-2024)", file `India_AQI_Integrated_Final.csv`.
+Zenodo Delhi covers 2015-01-01 → 2024-12-31; daily medians
+2023: 365/365 days, 2024: 366/366 days. 2022 is broken in
+Zenodo (1 date, 0 PM2.5 values) — do not use it for 2022.
+
+Validation on **1,727 overlapping days** where both Zenodo
+and OpenAQ have Delhi PM2.5:
+- Correlation: **0.599**
+- MAE (Zenodo vs OpenAQ): **39.2 µg/m³** (rule of thumb was < 20)
+- Mean bias (Zenodo − OpenAQ): **+4.0 µg/m³**
+
+So Zenodo roughly follows the trend but is off by ~39 µg/m³
+on a typical day — too noisy to fill specific missing days.
+It would only have filled 51 Delhi days anyway (46 in 2023,
+5 in 2024): Delhi's 2023–2024 gap is much smaller than the
+all-city average. Do not extend Zenodo to the other cities.
+
+Consequence: the model trains with the gap as-is. 2025–2026
+(the most recent, most complete years) are nearly complete,
+but the model sees far fewer 2023–2024 examples, including
+two stubble-burning seasons.
 
 Pune (50.3%) and Ahmedabad (57.9%) are weak across the whole
 period, not just in the gap years — likely fewer/later-starting
