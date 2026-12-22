@@ -1,75 +1,108 @@
 # Data quality
 
-## Day 2 — scripts built, small tests done (2026-12-21)
+## Day 2 — full fetch complete (2026-12-21/22)
 
-The full Day 2 fetch has **NOT** been run yet. Only the scripts below
-were built and tested on small samples. Arpit must run the full fetch
-in VS Code — see the commands in the project README.
+Arpit ran all three fetches in VS Code. Raw files are git-ignored and
+stay on his laptop only; counts below are from the saved parquets.
 
-### What was built
+### OpenAQ PM2.5 — 185,317 rows, 8 cities
 
-- `src/collect_openaq.py` — generalised from Delhi-only to all 8 cities
-  (Delhi, Mumbai, Bengaluru, Chennai, Kolkata, Hyderabad, Pune,
-  Ahmedabad). One parquet per city:
-  `data/raw/openaq/{city}_pm25_daily.parquet`. Delhi output is
-  identical to Day 1 (same file, same columns, plus a `city` column).
-  A failing sensor/city is skipped and the run continues.
-- `src/collect_weather.py` — Open-Meteo Archive API, no key.
-  Yearly chunks, max 6 daily variables per request, 2 s sleep between
-  requests, retry on the rate-limit error, saves after each city-year.
-  One parquet per city: `data/raw/weather/{city}_weather_daily.parquet`.
-- `src/collect_firms.py` — NASA FIRMS Area API, Punjab+Haryana bbox
-  73.8,27.6,77.8,32.6, 5-day windows, source VIIRS_NOAA20_NRT.
-  Default 2024-01-01 → today. One row per date: fire_count,
-  total_frp, mean_frp, high_confidence_count.
-  Output: `data/raw/firms/punjab_haryana_fires_daily.parquet`.
+| City | Rows |
+| --- | ---: |
+| Delhi | 73,605 |
+| Mumbai | 35,149 |
+| Kolkata | 17,332 |
+| Bengaluru | 13,917 |
+| Hyderabad | 12,827 |
+| Ahmedabad | 12,364 |
+| Pune | 10,952 |
+| Chennai | 9,171 |
+| **Total** | **185,317** |
 
-### Small-test counts (verified 2026-12-21)
+Delhi alone was 73,542 rows on Day 1 (2019-01-01 → 2026-12-19);
+the Day 2 run added 63 rows for the two new days.
 
-- **Weather, live:** Delhi, 2026-12-01 → 2026-12-19, 2 variables
-  (temperature_2m_max, temperature_2m_min) → **19 rows**, dates
-  2026-12-01 to 2026-12-19, columns date / temperature_2m_max /
-  temperature_2m_min / city. No rate-limit error on this small request.
-- **OpenAQ, synthetic:** `add_date_column` on 1,003 synthetic rows
-  (2 pages of 1,000) → date column present, 1,003 rows. Pagination
-  logic (`_has_more_pages`) tested: full page → more, short page → stop.
-  No live OpenAQ test was possible — no key is available in this
-  workspace, and Arpit's leaked key must be revoked, not reused.
-- **FIRMS, synthetic:** 3-fire CSV over 2 dates → 2 daily rows,
-  2024-10-15: 2 fires, total FRP 20.5, high-confidence 1.
-  Mocked 2-window fetch worked (1 window with fires, 1 empty).
-  Missing-key check: script exits with a clear message telling
-  Arpit to get a free key at
-  https://firms.modaps.eosdis.nasa.gov/api/map_key/ and put
-  `FIRMS_MAP_KEY=` in his local `.env` only.
-  No live FIRMS test was possible — Arpit does not have a key yet.
+### Weather (Open-Meteo) — 23,296 rows
 
-### Open-Meteo rate limit (observed)
+2,912 rows per city × 8 cities, 2019-01-01 → 2026-12-21, no gaps.
+12 daily variables per city-day.
 
-A 5-day × 8-variable request from this shared IP returned
-`{"error": true, "reason": "Daily API request limit exceeded.
-Please try again tomorrow."}`, while 1–2 variables over a year
-worked fine. That is why the script uses yearly chunks and at most
-6 variables per request. If Arpit hits the same error on the full
-run, he should wait and re-run — the script saves after each
-city-year, so a re-run only needs the skipped chunks, and the
-skipped chunks are printed at the end of each city.
+### FIRMS fires (Punjab+Haryana) — 1,036 daily rows, 171,179 fires
 
-### Still to run (Arpit, in VS Code)
+First run used `VIIRS_NOAA20_NRT` only: 82 daily rows, 11,805 fires,
+2026-10-01 → 2026-12-21. NRT covers roughly the last ~2 months only.
+The SP backfill (`VIIRS_NOAA20_SP`, 2024-01-01 → 2026-09-30) was
+merged in with `merge_with_existing()` in `collect_firms.py`
+(commit `b8a2c89d`), giving the full range
+2024-01-01 → 2026-12-21: **1,036 daily rows, 171,179 fires**.
+That added 954 fire-days, including the Oct–Nov 2024 and 2025
+stubble-burning seasons.
 
-1. `git pull` (get these Day 2 scripts)
-2. `python -m src.collect_openaq` — all 8 cities, 2019 → today
-3. `python -m src.collect_weather` — all 8 cities, 2019 → today
-4. Get a FIRMS key first, put it in local `.env`, then
-   `python -m src.collect_firms` — 2024 → today
-5. Paste the per-city row counts back here, and they will be
-   recorded in this file.
+## Day 3 — cleaned table (2026-12-23)
 
-## Day 3
+`python -m src.clean` (commit `6198ad1c`) merged the three sources
+into `data/processed/city_day.parquet`: one row per city per day,
+full calendar 2019-01-01 → 2026-12-21.
 
-Fill this in on Day 3 after `src/clean.py` runs. Do not guess the numbers.
+- **Saved: 23,296 rows** (8 cities × 2,912 days), exactly as expected.
+- PM2.5 is the **median** across a city's sensors for that day
+  (not the mean, so one faulty sensor cannot drag a city up).
+  `pm25_mean` and `n_sensors` are kept alongside it.
+- **Bad values dropped: 97 in total** — PM2.5 < 0 or > 2,000 µg/m³.
+  Delhi 40, Mumbai 12, Bengaluru 12, Kolkata 12, Ahmedabad 10,
+  Chennai 8, Pune 3, Hyderabad 0.
+- Fires are blank before 2024-01-01 (unknown, not 0). From 2024
+  onward a day with no fire row means 0 fires.
 
-- Rows per city:
-- Missing % per city / station / year:
-- Dropped rows (PM2.5 < 0 or > 2,000 µg/m³) and why:
-- The Nov 2022 – Feb 2025 OpenAQ gap, and the Zenodo fallback decision:
+### PM2.5 coverage in the cleaned table
+
+Overall: **77.5%** of city-days have a PM2.5 value.
+
+| City | PM2.5 present |
+| --- | ---: |
+| Mumbai | 96.9% |
+| Delhi | 96.5% |
+| Hyderabad | 95.0% |
+| Kolkata | 79.8% |
+| Chennai | 75.0% |
+| Bengaluru | 68.9% |
+| Ahmedabad | 57.9% |
+| Pune | 50.3% |
+
+### Missing PM2.5 by year (all cities)
+
+| Year | Missing |
+| --- | ---: |
+| 2019 | 31.4% |
+| 2020 | 6.4% |
+| 2021 | 17.1% |
+| 2022 | 31.3% |
+| 2023 | 54.6% |
+| 2024 | 31.9% |
+| 2025 | 4.5% |
+| 2026 | 2.1% |
+
+### The Nov 2022 – Feb 2025 OpenAQ gap, and the Zenodo fallback
+
+The gap is real and visible above: 2023 is the worst year
+(54.6% missing), 2024 is 31.9% missing. It is a source gap in
+OpenAQ/CPCB data, not a bug in the fetch — the same gap was
+already present in the Day 1 Delhi-only fetch (2023: 321 rows,
+2024: 587 rows, vs 15,476 in 2025).
+
+**Decision: Zenodo fallback still to be decided.** Options:
+1. Fetch the Zenodo harmonised CPCB dataset for 2023–2024 and
+   fill the gap — best coverage, but a new source to validate
+   (different sensors/averaging, needs a careful merge).
+2. Train with the gap as-is — simplest, and 2025–2026 (the most
+   recent, most complete years) are nearly complete, but the
+   model sees far fewer 2023–2024 examples, including two
+   stubble-burning seasons.
+3. Compromise: use Zenodo only for Delhi first (the best-covered
+   city), check it lines up with OpenAQ where they overlap,
+   then decide whether to extend it to the other cities.
+
+Pune (50.3%) and Ahmedabad (57.9%) are weak across the whole
+period, not just in the gap years — likely fewer/later-starting
+sensors there. That is a separate coverage issue from the
+2023–2024 gap, and the Zenodo dataset may or may not help there.
